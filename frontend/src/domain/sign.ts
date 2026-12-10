@@ -1,10 +1,12 @@
 import type { EntryRow } from '@/data/types'
+import { isSemver, normalizePath } from './sign-link'
 
 export const MODULE = 'sign'
 export const ENTITY = '签名验证'
 export const NAME = '签名验证'
 export const OPERATION_TERM = "验证签名"
-export const FIELDS = ["签名对象", "签名算法", "验证结果", "稿件标识", "经手编辑", "登记日期", "备注"]
+// 「编译版本」是签名归属到具体产物版本的标签；历史记录允许为空（归属待确定）。
+export const FIELDS = ["签名对象", "签名算法", "验证结果", "编译版本", "稿件标识", "经手编辑", "登记日期", "备注"]
 export const REQUIRED_FIELDS = ["签名对象", "签名算法", "验证结果"]
 export const STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
 export const ACTION_RULES: Record<string, string> = {"验证签名": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
@@ -18,6 +20,8 @@ export function validate(values: Record<string, string>): string[] {
   if (values['签名算法']?.trim() && !VALID_ALGOS.includes(values['签名算法'].trim())) errors.push(`签名算法必须为：${VALID_ALGOS.join('、')}`)
   if (values['验证结果']?.trim() && !VALID_RESULTS.includes(values['验证结果'].trim())) errors.push(`验证结果必须为：${VALID_RESULTS.join('、')}`)
   if (values['签名对象']?.trim() && values['签名对象'].trim().length < 5) errors.push('签名对象路径长度不足')
+  // 编译版本标签可选；填写时必须是 semver，便于与产物的「编译版本」精确配对。
+  if (values['编译版本']?.trim() && !isSemver(values['编译版本'].trim())) errors.push('编译版本需符合 semver 格式，如 3.2.0；历史无标签记录可留空')
   if (values['稿件标识']?.trim() && !/^SIGN-\d{4}$/.test(values['稿件标识'].trim())) errors.push('稿件标识格式需为 SIGN-XXXX')
   return errors
 }
@@ -49,9 +53,12 @@ export function signsByEditor(rows: EntryRow[]): Record<string, number> {
   return d
 }
 
-// 跨模块：检查签名对象是否与构建产物路径匹配
+// 跨模块：检查签名对象是否与构建产物路径精确匹配。
+// 不再使用双向 includes：同一路径的两个编译版本必须靠版本标签区分，
+// 前缀/包含关系会把无关的哈希文件名误判为同一对象。
 export function checkSignAgainstArtifact(signObject: string, artifactRows: EntryRow[]): boolean {
-  return artifactRows.some(r => String(r['产物路径'] ?? '').includes(signObject) || signObject.includes(String(r['产物路径'] ?? '')))
+  const target = normalizePath(signObject)
+  return artifactRows.some(r => normalizePath(String(r['产物路径'] ?? '')) === target)
 }
 
 // 按算法和结果交叉分析

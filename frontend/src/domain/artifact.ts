@@ -1,4 +1,13 @@
 import type { EntryRow } from '@/data/types'
+import {
+  artifactAssociationStats,
+  artifactPath as pathOfArtifact,
+  artifactVersion as versionOfArtifact,
+  attributeSigns,
+  linksForArtifact,
+  normalizePath,
+  signVersionTag,
+} from './sign-link'
 
 export const MODULE = 'artifact'
 export const ENTITY = '构建产物'
@@ -9,7 +18,8 @@ export const REQUIRED_FIELDS = ["产物路径", "编译版本", "签名摘要"]
 export const STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
 export const ACTION_RULES: Record<string, string> = {"登记产物": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
 
-const PATH_RE = /^\/dist\/[a-zA-Z0-9_\-\/]+\.(js|css|html|map|json|svg|png|jpg|woff2?)$/
+// 文件名允许包含点（如 app.abc123.js），扩展名仍限定在白名单内。
+const PATH_RE = /^\/dist\/[a-zA-Z0-9_\-\/.]+\.(js|css|html|map|json|svg|png|jpg|woff2?)$/
 const SEMVER_RE = /^\d+\.\d+\.\d+(-\w+)?$/
 const SIGNATURE_RE = /^[a-fA-F0-9]{64}$/
 const VALID_FILE_TYPES: Record<string, string> = { 'js': 'JavaScript', 'css': 'CSS样式', 'html': 'HTML入口', 'map': 'SourceMap', 'json': '配置文件', 'svg': '矢量图像', 'png': '位图图像', 'jpg': '位图图像', 'woff': '字体文件', 'woff2': '字体文件' }
@@ -54,11 +64,62 @@ export function findDuplicateSignatures(rows: EntryRow[]): string[] {
 // 跨模块：检查产物是否在构建配置中引用
 export function checkArtifactInConfig(artifactPath: string, configRows: EntryRow[]): boolean { return configRows.some(r => String(r['配置值'] ?? '').includes(artifactPath)) }
 
-// 跨模块：检查产物签名是否已通过验证
-export function checkArtifactSignStatus(artifactPath: string, signRows: EntryRow[]): { signed: boolean; verified: boolean; result: string } {
-  const sign = signRows.find(r => String(r['签名对象'] ?? '') === artifactPath || artifactPath.includes(String(r['签名对象'] ?? '')))
-  if (!sign) return { signed: false, verified: false, result: '未签名' }
-  return { signed: true, verified: String(sign['验证结果'] ?? '') === '通过', result: String(sign['验证结果'] ?? '未知') }
+// 跨模块：检查产物签名是否已通过验证。
+// 新版本签名：
+// - 不传 version 时保持旧调用形态，但路径改为精确匹配（不再双向 includes）；
+// - 传入 version 时（推荐）只认可「路径相同且编译版本标签一致」或
+//   「同路径仅有一个版本」的确定归属签名；无标签多版本的历史签名不会被当作该版本的核验依据。
+export function checkArtifactSignStatus(
+  artifactPath: string,
+  signRows: EntryRow[],
+  version?: string,
+  artifactRows?: EntryRow[],
+): { signed: boolean; verified: boolean; result: string; signId?: number; attribution?: string } {
+  const targetPath = normalizePath(artifactPath)
+  const samePath = signRows.filter(r => normalizePath(String(r['签名对象'] ?? '')) === targetPath)
+  if (samePath.length === 0) return { signed: false, verified: false, result: '未签名' }
+
+  if (version !== undefined && artifactRows) {
+    const realArtifact = artifactRows.find(
+      (a) => pathOfArtifact(a) === targetPath && versionOfArtifact(a) === version.trim(),
+    )
+    if (realArtifact) {
+      const view = linksForArtifact(realArtifact, signRows, artifactRows)
+      const basis = view.basis[0] ?? view.own[0]
+      if (basis) {
+        return {
+          signed: true,
+          verified: basis.effective,
+          result: String(basis.result ?? '未知'),
+          signId: basis.signId,
+          attribution: basis.kind,
+        }
+      }
+      const unresolved = view.unresolved[0]
+      return {
+        signed: samePath.length > 0,
+        verified: false,
+        result: unresolved ? '归属待确定' : '未签名',
+        attribution: unresolved?.kind ?? '无确定归属',
+      }
+    }
+    // 调用方给出的版本不在产物行中：按签名标签推导归属，绝不把无标签多版本记录算进来。
+    const attrs = attributeSigns(samePath, artifactRows)
+    const match = attrs.find((a) => a.tagVersion === version.trim() && a.attributed) ?? attrs.find((a) => a.artifactVersion === version.trim())
+    if (match && match.attributed) {
+      return { signed: true, verified: match.effective, result: match.result || '未知', signId: match.signId, attribution: match.kind }
+    }
+    return { signed: samePath.length > 0, verified: false, result: '归属待确定', attribution: match?.kind ?? '无确定归属' }
+  }
+
+  const passed = samePath.find(r => String(r['验证结果'] ?? '') === '通过' && String(r.status ?? '') !== '已撤回')
+  const chosen = passed ?? samePath.find(r => signVersionTag(r) !== '') ?? samePath[0]
+  return {
+    signed: true,
+    verified: String(chosen['验证结果'] ?? '') === '通过' && String(chosen.status ?? '') !== '已撤回',
+    result: String(chosen['验证结果'] ?? '未知'),
+    signId: Number(chosen.id) || undefined,
+  }
 }
 
 // 按经手编辑统计
@@ -75,10 +136,28 @@ export function artifactsByFileTypeDescription(rows: EntryRow[]): { type: string
 // 按日期统计产物
 export function artifactsByDate(rows: EntryRow[]): Record<string, number> { const d: Record<string, number> = {}; for (const r of rows) { d[String(r['登记日期'] ?? '未知')] = (d[String(r['登记日期'] ?? '未知')] || 0) + 1 } return d }
 
-// 检查是否所有产物都已签名
-export function artifactSignCoverage(artifactRows: EntryRow[], signRows: EntryRow[]): { total: number; signed: number; unsigned: number; coverage: string } {
-  const signedPaths = new Set(signRows.map(r => String(r['签名对象'] ?? '')))
+// 检查是否所有产物版本都已关联到「确定归属」的签名。
+// 严格按 路径+编译版本 归属：同一路径的两个版本不会共享一条无标签历史签名，
+// 归属待定的签名单独计入 unresolved，不再模糊地把两个版本都算作已签名。
+export function artifactSignCoverage(
+  artifactRows: EntryRow[],
+  signRows: EntryRow[],
+): { total: number; signed: number; unsigned: number; coverage: string; verified: number; unresolved: number } {
+  const stats = artifactAssociationStats(artifactRows, signRows)
   let signed = 0
-  for (const a of artifactRows) { if ([...signedPaths].some(p => String(a['产物路径'] ?? '').includes(p) || p.includes(String(a['产物路径'] ?? '')))) signed++ }
-  return { total: artifactRows.length, signed, unsigned: artifactRows.length - signed, coverage: artifactRows.length > 0 ? ((signed / artifactRows.length) * 100).toFixed(1) + '%' : '0%' }
+  let verified = 0
+  for (const a of artifactRows) {
+    const links = linksForArtifact(a, signRows, artifactRows)
+    if (links.own.length > 0) signed++
+    if (links.verified) verified++
+  }
+  const unresolved = stats.unresolvedSignCount
+  return {
+    total: artifactRows.length,
+    signed,
+    unsigned: artifactRows.length - signed,
+    coverage: artifactRows.length > 0 ? ((signed / artifactRows.length) * 100).toFixed(1) + '%' : '0%',
+    verified,
+    unresolved,
+  }
 }
